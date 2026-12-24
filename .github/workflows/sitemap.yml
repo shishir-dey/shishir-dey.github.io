@@ -1,0 +1,182 @@
+# GitHub Pages publishing source: Deploy from a branch -> main -> / (root).
+name: Update project sitemap
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '11 4 * * 1'  # Monday, 09:41 IST (04:11 UTC)
+
+concurrency:
+  group: project-sitemap
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  discover:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      xml: ${{ steps.generate.outputs.xml }}
+    steps:
+      - name: Discover public project sites, including additional API pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "users/$GITHUB_REPOSITORY_OWNER/repos?type=owner&per_page=100" \
+            --jq '.[] | select(.has_pages == true and .private == false) | .name' \
+            > projects.txt
+          test -s projects.txt
+
+      - name: Install headless Chromium
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet playwright==1.58.0
+          .venv/bin/playwright install --with-deps --only-shell chromium
+
+      - name: Follow redirects and generate XML
+        id: generate
+        run: |
+          .venv/bin/python - <<'PY'
+          import base64, os, time
+          import xml.etree.ElementTree as ET
+          from datetime import datetime, timezone
+          from email.utils import parsedate_to_datetime
+          from pathlib import Path
+          from urllib.parse import urldefrag, urlsplit
+          from playwright.sync_api import sync_playwright, Error
+
+          host = os.environ["GITHUB_REPOSITORY_OWNER"].lower() + ".github.io"
+          origin = "https://" + host
+          projects = sorted(set(Path("projects.txt").read_text().split()), key=str.lower)
+
+          def modified(header):
+              # A run date or an unrelated repository push is not a page update.
+              if header:
+                  try:
+                      dt = parsedate_to_datetime(header)
+                      if dt.tzinfo and dt <= datetime.now(timezone.utc):
+                          return dt.astimezone(timezone.utc).date().isoformat()
+                  except (TypeError, ValueError, OverflowError):
+                      pass
+              return None
+
+          def inspect(browser, start):
+              context = browser.new_context(service_workers="block")
+              try:
+                  page = context.new_page()
+                  documents = []
+                  def record(res):
+                      if res.request.is_navigation_request() and res.frame == page.main_frame:
+                          documents.append(res)
+                  page.on("response", record)
+                  page.goto(start, wait_until="domcontentloaded", timeout=25000)
+                  # The Rust landing pages navigate via a three-second JS timer.
+                  page.wait_for_timeout(5000)
+                  page.wait_for_load_state("domcontentloaded", timeout=15000)
+                  url = urldefrag(page.url).url
+                  if not url.startswith(origin + "/") or urlsplit(url).path == "/":
+                      return None  # External domain or the personal homepage.
+                  if not documents or urldefrag(documents[-1].url).url != url:
+                      raise ValueError("No matching final document for " + url)
+                  res = documents[-1]
+                  if res.status != 200 or "text/html" not in res.headers.get("content-type", ""):
+                      raise ValueError(f"Unexpected HTTP {res.status} or content type at {url}")
+                  if page.locator('meta[http-equiv="refresh" i]').count():
+                      raise ValueError("Unresolved refresh at " + url)
+                  tags = page.locator('meta[name="robots" i], meta[name="googlebot" i]')
+                  directives = [res.headers.get("x-robots-tag", "")]
+                  directives += tags.evaluate_all("els => els.map(el => el.content)")
+                  if {"none", "noindex"} & set(" ".join(directives).lower().replace(",", " ").split()):
+                      return None
+                  return url, modified(res.headers.get("last-modified"))
+              finally:
+                  context.close()
+
+          entries = {}
+          with sync_playwright() as pw:
+              browser = pw.chromium.launch()
+              for name in projects:
+                  if name.lower() == host:
+                      continue
+                  # Standard Pages URL, preserving the repository's exact case.
+                  start = f"{origin}/{name}/"
+                  for attempt in range(3):
+                      try:
+                          result = inspect(browser, start)
+                          break
+                      except (Error, ValueError) as exc:
+                          if attempt == 2:
+                              raise  # Never publish a partial sitemap after a failed crawl.
+                          print(f"Retrying {name}: {exc}", flush=True)
+                          time.sleep(2 ** attempt)
+                  if result:
+                      url, date = result
+                      entries[url] = date
+                      print(name, "->", url, date or "(no reliable date)", flush=True)
+                  else:
+                      print("Skipping external, root or noindex destination:", name, flush=True)
+              browser.close()
+
+          if not 0 < len(entries) <= 50000:
+              raise ValueError("Refusing to publish an empty or oversized sitemap")
+          root = ET.Element("urlset", xmlns="http://www.sitemaps.org/schemas/sitemap/0.9")
+          for url, date in sorted(entries.items(), key=lambda pair: pair[0].lower()):
+              node = ET.SubElement(root, "url")
+              ET.SubElement(node, "loc").text = url
+              if date:
+                  ET.SubElement(node, "lastmod").text = date
+          ET.indent(root, space="  ")
+          xml = ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
+          ET.fromstring(xml)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("xml=" + base64.b64encode(xml).decode("ascii"), file=out)
+          print(f"Generated {len(entries)} unique project URLs.")
+          PY
+
+  publish:
+    needs: discover
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pages: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+
+      - name: Check publishing source, update the root file and rebuild Pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SITEMAP: ${{ needs.discover.outputs.xml }}
+        run: |
+          set -euo pipefail
+          source_info=$(gh api "repos/$GITHUB_REPOSITORY/pages" \
+            --jq '[(.build_type // "legacy"), .source.branch, .source.path] | join(" ")')
+          if [[ "$source_info" != "legacy main /" ]]; then
+            echo "::error::Expected Pages to publish from main / (root). Found: $source_info"
+            exit 1
+          fi
+          test -n "$SITEMAP"
+          printf '%s' "$SITEMAP" | base64 --decode > sitemap.xml
+          git add -- sitemap.xml
+          if git diff --cached --quiet -- sitemap.xml; then
+            # Retry a previously missed build, even when the file is unchanged.
+            if curl -fsS --max-time 20 "https://${GITHUB_REPOSITORY#*/}/sitemap.xml" \
+              | cmp -s - sitemap.xml; then
+              echo "Published sitemap is current."
+              exit 0
+            fi
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m "Update project sitemap" -- sitemap.xml
+            git push origin HEAD:main
+          fi
+          # A push using GITHUB_TOKEN does not itself start a Pages build.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --silent
